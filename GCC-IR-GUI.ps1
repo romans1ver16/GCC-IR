@@ -134,7 +134,7 @@ function New-Button([string]$Text, [int]$X, [int]$W, $Back) {
 $btnRun    = New-Button 'Run'                    12 120 $green
 $btnClient = New-Button 'Open client report'    142 170 $blue
 $btnTech   = New-Button 'Open technician report' 322 190 $blue
-$btnFolder = New-Button 'Open results folder'   522 170 $null
+$btnFolder = New-Button 'Open reports folder'   522 170 $null
 foreach ($b in @($btnClient, $btnTech, $btnFolder)) { $b.Enabled = $false }
 
 $status = New-Object System.Windows.Forms.Label
@@ -244,12 +244,18 @@ $btnRun.Add_Click({
 function Open-Report([string]$Pattern) {
     if (-not $script:resultDir) { return }
     $f = Get-ChildItem -LiteralPath $script:resultDir.FullName -Filter $Pattern -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($f) { Start-Process $f.FullName; return $true }
-    return $false
+    if (-not $f) { return $false }
+    # The results folder is locked to Administrators; the browser runs without admin rights, so open a copy in this user's temp folder
+    $dest = Join-Path $env:TEMP 'GCC-IR-Reports'
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    $copy = Join-Path $dest $f.Name
+    Copy-Item -LiteralPath $f.FullName -Destination $copy -Force
+    Start-Process $copy
+    return $true
 }
 $btnClient.Add_Click({ if (-not (Open-Report 'ClientReport_*.pdf')) { if (-not (Open-Report 'ClientReport_*.html')) { [System.Windows.Forms.MessageBox]::Show('No client report was found for this run.', 'GC Computers') | Out-Null } } })
 $btnTech.Add_Click({ if (-not (Open-Report 'TechnicianReport_*.html')) { [System.Windows.Forms.MessageBox]::Show('No technician report was found for this run.', 'GC Computers') | Out-Null } })
-$btnFolder.Add_Click({ if ($script:resultDir) { Start-Process explorer.exe -ArgumentList "`"$($script:resultDir.FullName)`"" } })
+$btnFolder.Add_Click({ $rep = 'C:\GCC\Reports'; if (Test-Path -LiteralPath $rep) { Start-Process explorer.exe -ArgumentList "`"$rep`"" } elseif ($script:resultDir) { Start-Process explorer.exe -ArgumentList "`"$($script:resultDir.FullName)`"" } })
 
 $form.Add_FormClosing({
     param($s, $e)

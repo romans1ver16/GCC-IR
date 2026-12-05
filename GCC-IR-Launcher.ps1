@@ -81,9 +81,14 @@ if (-not $isSystem -and [Environment]::UserInteractive -and $env:GCCIR_NOOPEN -n
     if ($latest) {
         $open = Get-ChildItem $latest.FullName -Filter 'ClientReport_*.pdf' -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $open) { $open = Get-ChildItem $latest.FullName -Filter 'ClientReport_*.html' -ErrorAction SilentlyContinue | Select-Object -First 1 }
-        if ($open) { Start-Process $open.FullName }
         $tech = Get-ChildItem $latest.FullName -Filter 'TechnicianReport_*.html' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($tech) { Start-Process $tech.FullName }
+        $dest = Join-Path $env:TEMP 'GCC-IR-Reports'
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        foreach ($f in @($open, $tech) | Where-Object { $_ }) {
+            $copy = Join-Path $dest $f.Name
+            Copy-Item -LiteralPath $f.FullName -Destination $copy -Force
+            Start-Process $copy
+        }
     }
 }
 exit $code

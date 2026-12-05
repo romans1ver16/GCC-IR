@@ -80,7 +80,7 @@
     Datto RMM component variables (all optional, read from environment):
       Mode (Audit|Remediate)  DaysBack  TrustedTVIds  AllowList  KeepTunnels  RemoveQuickAssist
       DisableRDP  DefenderScan (None|Quick|Full)  UdfSlot
-    Author : GC Computers, Inc.   Version: 1.2.3
+    Author : GC Computers, Inc.   Version: 1.2.4
 #>
 [CmdletBinding()]
 param(
@@ -138,7 +138,7 @@ if (-not $PSBoundParameters.ContainsKey('UdfSlot') -and $env:UdfSlot -match '^\d
 $TrustedTeamViewerIds = @($TrustedTeamViewerIds | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_ -replace '\s','' } | Where-Object { $_ })
 $AllowList            = @($AllowList | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
-$script:ToolVersion  = '1.2.3'
+$script:ToolVersion  = '1.2.4'
 $script:Timeline     = New-Object System.Collections.Generic.List[object]
 $script:Blocked      = New-Object System.Collections.Generic.List[object]
 $script:DefenderIOCs = New-Object System.Collections.Generic.List[object]
@@ -148,6 +148,7 @@ $script:InVerify     = $false
 $script:QuickAssistPresent = $false
 $script:ClientReportPath = $null
 $script:ClientPdfPath = $null
+$script:HandoutDir = $null
 $script:ReportPath = $null
 
 # Plain-English explanation used when a finding does not supply its own
@@ -2194,6 +2195,15 @@ td.when{white-space:nowrap;color:#475569;width:170px}
             Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $edge -and $_.StartTime -ge $script:StartTime -and ((Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine -match [regex]::Escape($work)) } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         } else { Write-Log 'Microsoft Edge not found - open the client HTML report and use Print > Save as PDF.' 'WARN' }
+        # Readable handout copy (the results folder itself is locked to SYSTEM/Administrators)
+        try {
+            $handout = 'C:\GCC\Reports'
+            New-Item -ItemType Directory -Path $handout -Force | Out-Null
+            Copy-Item -LiteralPath $script:ClientReportPath -Destination $handout -Force
+            if ($script:ClientPdfPath) { Copy-Item -LiteralPath $script:ClientPdfPath -Destination $handout -Force }
+            $script:HandoutDir = $handout
+            Write-Log "Client report copy for handing over: $handout" 'OK'
+        } catch { Write-Log "Could not copy the client report to C:\GCC\Reports: $($_.Exception.Message)" 'WARN' }
     } catch { Write-Log "Client report error: $($_.Exception.Message)" 'WARN' }
 
     $script:ReportPath = Join-Path $script:OutDir ("TechnicianReport_{0}_{1}.html" -f $env:COMPUTERNAME, $stamp)
@@ -2309,6 +2319,7 @@ if ($script:IsRemediate) { Write-Host ("   Actions   OK:{0}  Failed:{1}" -f @($s
 if ($script:RebootNeeded) { Write-Host '   REBOOT REQUIRED, then run the tool again to verify.' -ForegroundColor Yellow }
 if ($script:ClientPdfPath) { Write-Host "   Client  : $script:ClientPdfPath" -ForegroundColor Green } elseif ($script:ClientReportPath) { Write-Host "   Client  : $script:ClientReportPath" -ForegroundColor Green }
 Write-Host "   Tech    : $script:ReportPath"
+if ($script:HandoutDir) { Write-Host "   Handout : $script:HandoutDir (client report, readable without admin)" -ForegroundColor Green }
 Write-Host "   Evidence: $script:EvidenceDir"
 Write-Host ' ==========================================================================' -ForegroundColor DarkCyan
 exit 0

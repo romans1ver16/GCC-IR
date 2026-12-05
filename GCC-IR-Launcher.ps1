@@ -26,8 +26,15 @@ Unblock-File -LiteralPath $tool -ErrorAction SilentlyContinue
 $toolArgs = $args
 
 function Invoke-Toolkit {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool @toolArgs
-    return $LASTEXITCODE
+    # Run as a separate process that writes straight to this console/output (never captured into a variable)
+    $quoted = foreach ($a in (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tool) + @($toolArgs))) {
+        $t = [string]$a
+        if ($t -eq '' -or $t -match '[\s"]') { '"' + ($t -replace '"', '\"') + '"' } else { $t }
+    }
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList ($quoted -join ' ') -NoNewWindow -PassThru
+    $null = $p.Handle          # keeps the exit code available after the process ends
+    $p.WaitForExit()
+    return [int]$p.ExitCode
 }
 
 function Get-ToolkitThreatIds {

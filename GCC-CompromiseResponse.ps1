@@ -80,7 +80,7 @@
     Datto RMM component variables (all optional, read from environment):
       Mode (Audit|Remediate)  DaysBack  TrustedTVIds  AllowList  KeepTunnels  RemoveQuickAssist
       DisableRDP  DefenderScan (None|Quick|Full)  UdfSlot
-    Author : GC Computers, Inc.   Version: 1.2.0
+    Author : GC Computers, Inc.   Version: 1.2.1
 #>
 [CmdletBinding()]
 param(
@@ -138,7 +138,7 @@ if (-not $PSBoundParameters.ContainsKey('UdfSlot') -and $env:UdfSlot -match '^\d
 $TrustedTeamViewerIds = @($TrustedTeamViewerIds | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_ -replace '\s','' } | Where-Object { $_ })
 $AllowList            = @($AllowList | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
-$script:ToolVersion  = '1.2.0'
+$script:ToolVersion  = '1.2.1'
 $script:Timeline     = New-Object System.Collections.Generic.List[object]
 $script:Blocked      = New-Object System.Collections.Generic.List[object]
 $script:DefenderIOCs = New-Object System.Collections.Generic.List[object]
@@ -360,7 +360,9 @@ function Get-ExecutablePath([string]$CommandLine) {
     }
     $m = [regex]::Match($c, '^(.+?\.(exe|com|bat|cmd|ps1|vbs|js|dll|scr|msi))(\s|,|$)', 'IgnoreCase')
     if ($m.Success) { return $m.Groups[1].Value }
-    return ($c -split '\s+')[0]
+    $first = (($c -split '\s+')[0]).Trim('"')
+    if ([string]::IsNullOrWhiteSpace($first)) { return $null }
+    return $first
 }
 
 function Get-CommandRemainder([string]$CommandLine) {
@@ -389,7 +391,8 @@ function Get-SignatureInfo([string]$Path) {
     if (-not $Path) { return [pscustomobject]@{ Exists = $false; Status = 'NoPath'; Signer = '' } }
     if ($script:SigCache.ContainsKey($Path)) { return $script:SigCache[$Path] }
     $r = [pscustomobject]@{ Exists = $false; Status = 'Missing'; Signer = '' }
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+    if ($Path.IndexOfAny([IO.Path]::GetInvalidPathChars()) -ge 0 -or $Path -match '["<>|*?]') { $script:SigCache[$Path] = $r; return $r }
+    if (Test-Path -LiteralPath $Path -PathType Leaf -ErrorAction SilentlyContinue) {
         try {
             $s = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
             $signer = ''

@@ -8,7 +8,7 @@
 .DESCRIPTION
     Built for GC Computers, Inc. MSP use. Runs as SYSTEM from Datto RMM or interactively as admin.
 
-    NEVER TOUCHED (protected): TeamViewer, Datto RMM (CentraStage / AEMAgent / CagService),
+    NEVER TOUCHED (protected): TeamViewer, Datto RMM (CentraStage / AEMAgent / CagService), Kaseya One / Kaseya 365,
     Datto AV, Datto EDR (Infocyte / HUNTAgent), Datto backup agents (Datto Windows Agent,
     ShadowSnap/StorageCraft), and this tool's own output folder. Add more with -AllowList.
 
@@ -80,7 +80,7 @@
     Datto RMM component variables (all optional, read from environment):
       Mode (Audit|Remediate)  DaysBack  TrustedTVIds  AllowList  KeepTunnels  RemoveQuickAssist
       DisableRDP  DefenderScan (None|Quick|Full)  UdfSlot
-    Author : GC Computers, Inc.   Version: 1.2.1
+    Author : GC Computers, Inc.   Version: 1.2.3
 #>
 [CmdletBinding()]
 param(
@@ -138,7 +138,7 @@ if (-not $PSBoundParameters.ContainsKey('UdfSlot') -and $env:UdfSlot -match '^\d
 $TrustedTeamViewerIds = @($TrustedTeamViewerIds | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_ -replace '\s','' } | Where-Object { $_ })
 $AllowList            = @($AllowList | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
-$script:ToolVersion  = '1.2.1'
+$script:ToolVersion  = '1.2.3'
 $script:Timeline     = New-Object System.Collections.Generic.List[object]
 $script:Blocked      = New-Object System.Collections.Generic.List[object]
 $script:DefenderIOCs = New-Object System.Collections.Generic.List[object]
@@ -255,7 +255,7 @@ function Add-Timeline {
 
 #region ---------------------------------------------------------------- Catalog & matching
 # Protected products - anything whose name/path/metadata matches this is NEVER touched
-$script:ProtectedRx = '(?i)teamviewer|datto|centrastage|cagservice|aemagent|infocyte|huntagent|storagecraft|shadowsnap|shadowprotect|autotask endpoint|\\gcc\\incidentresponse'
+$script:ProtectedRx = '(?i)teamviewer|datto|kaseyaone|kaseya one|kaseya 365|centrastage|cagservice|aemagent|infocyte|huntagent|storagecraft|shadowsnap|shadowprotect|autotask endpoint|\\gcc\\incidentresponse|^[a-z]:\\gcc\\|[\s"''][a-z]:\\gcc\\'
 foreach ($a in $AllowList) { $script:ProtectedRx += '|' + [regex]::Escape($a) }
 if ($PSCommandPath) { $script:ProtectedRx += '|' + [regex]::Escape($PSCommandPath) }
 
@@ -298,7 +298,7 @@ $script:Catalog = @(
     [pscustomobject]@{ Name='Atera';                       Category='RMM';          Rx='\batera';                                                     Silent=$null }
     [pscustomobject]@{ Name='NinjaOne';                    Category='RMM';          Rx='ninjarmm|ninjaone|\bncstreamer';                              Silent=$null }
     [pscustomobject]@{ Name='N-able (N-central/N-sight/Take Control)'; Category='RMM'; Rx='n-able|n-central|take control agent|\bbasupsrvc|beanywhere|solarwinds msp|advanced monitoring agent'; Silent=$null }
-    [pscustomobject]@{ Name='Kaseya VSA';                  Category='RMM';          Rx='kaseya agent|kaseya vsa|\bagentmon\b|kaseyaone';              Silent=$null }
+    [pscustomobject]@{ Name='Kaseya VSA';                  Category='RMM';          Rx='kaseya agent|kaseya vsa|\bagentmon\b';              Silent=$null }
     [pscustomobject]@{ Name='ManageEngine';                Category='RMM';          Rx='manageengine|uemsagent|desktopcentral';                       Silent=$null }
     [pscustomobject]@{ Name='Action1';                     Category='RMM';          Rx='action1';                                                     Silent=$null }
     [pscustomobject]@{ Name='MeshCentral / MeshAgent';     Category='RMM';          Rx='meshagent|meshcentral|mesh agent';                            Silent=$null }
@@ -422,7 +422,7 @@ function Get-CommandRisk {
     $reasons = @()
     if ($Exe -match '(?i)\\AppData\\Local\\Microsoft\\WindowsApps\\') { $Exe = $null }   # Store app aliases (Teams etc.) - reparse points, not real binaries
     if ($Command -match '(?i)\b(powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|cmd)(\.exe)?\b' -and
-        $Command -match '(?i)https?://|\s-e(nc|ncodedcommand)?\s|frombase64|downloadstring|downloadfile|-w(indowstyle)?\s+h|bypass|\\appdata\\|\\temp\\|\\users\\public\\') {
+        $Command -match '(?i)https?://|\s-e(nc|ncodedcommand)?\s|frombase64|downloadstring|downloadfile|\\appdata\\|\\temp\\|\\users\\public\\|\\downloads\\|\\programdata\\[^\\]+\.(ps1|vbs|js|jse|hta|bat|cmd)\b') {
         $reasons += 'Script host with suspicious arguments'
     }
     if ($Exe) {
@@ -1273,7 +1273,7 @@ function Test-LogonActivity {
     foreach ($r in $pRows) { Add-Timeline $r.Time 'Windows flagged a suspicious PowerShell command' 'High' 'PowerShell log' }
     if ($pRows.Count) {
         Add-Table 'Suspicious PowerShell script blocks' $pRows
-        Add-Finding 'High' 'PowerShell' "$($pRows.Count) suspicious PowerShell script block(s) logged" 'Windows flagged these script blocks as suspicious. Review the table.'
+        Add-Finding 'Medium' 'PowerShell' "$($pRows.Count) PowerShell script block(s) flagged by Windows" 'Windows flags many normal admin scripts too. Review the table for anything that is not yours.'
     }
 }
 
@@ -2156,19 +2156,43 @@ td.when{white-space:nowrap;color:#475569;width:170px}
         $clientHtml | Out-File -LiteralPath $script:ClientReportPath -Encoding UTF8
         Write-Log "Client report: $script:ClientReportPath" 'OK'
 
-        # PDF via Microsoft Edge (built into Windows 10/11)
+        # PDF via Microsoft Edge (built into Windows 10/11). Rendered in a temp folder Edge can always read/write,
+        # then moved into the (locked-down) results folder. Edge can hand off and exit early, so wait for the file.
         $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
         if ($edge) {
-            $pdf = [IO.Path]::ChangeExtension($script:ClientReportPath, '.pdf')
-            $prof = Join-Path $env:TEMP ("gccir-edge-" + [guid]::NewGuid().ToString('N'))
-            $uri = ([Uri]$script:ClientReportPath).AbsoluteUri
-            $argStr = "--headless=new --disable-gpu --no-first-run --no-pdf-header-footer --user-data-dir=`"$prof`" --print-to-pdf=`"$pdf`" `"$uri`""
-            $ep = Start-Process -FilePath $edge -ArgumentList $argStr -PassThru -WindowStyle Hidden
-            if (-not $ep.WaitForExit(90000)) { try { $ep.Kill() } catch {} }
-            Start-Sleep -Seconds 1
-            Remove-Item -LiteralPath $prof -Recurse -Force -ErrorAction SilentlyContinue
-            if (Test-Path -LiteralPath $pdf) { $script:ClientPdfPath = $pdf; Write-Log "Client PDF: $pdf" 'OK' }
-            else { Write-Log 'PDF could not be created - open the client HTML report and use Print > Save as PDF.' 'WARN' }
+            $pdf  = [IO.Path]::ChangeExtension($script:ClientReportPath, '.pdf')
+            $work = Join-Path $env:SystemRoot ("Temp\gccir-pdf-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $work -Force | Out-Null
+            $srcHtml = Join-Path $work 'report.html'
+            $tmpPdf  = Join-Path $work 'report.pdf'
+            Copy-Item -LiteralPath $script:ClientReportPath -Destination $srcHtml -Force
+            $uri = ([Uri]$srcHtml).AbsoluteUri
+            foreach ($mode in @('--headless=new', '--headless')) {
+                $prof = Join-Path $work ('profile' + $mode.Length)
+                $argStr = "$mode --disable-gpu --no-first-run --no-default-browser-check --disable-extensions --no-pdf-header-footer --print-to-pdf-no-header --user-data-dir=`"$prof`" --print-to-pdf=`"$tmpPdf`" `"$uri`""
+                try {
+                    $ep = Start-Process -FilePath $edge -ArgumentList $argStr -PassThru -WindowStyle Hidden
+                    $deadline = (Get-Date).AddSeconds(60); $lastSize = -1
+                    while ((Get-Date) -lt $deadline) {
+                        Start-Sleep -Milliseconds 750
+                        if (Test-Path -LiteralPath $tmpPdf) {
+                            $size = (Get-Item -LiteralPath $tmpPdf).Length
+                            if ($size -gt 0 -and $size -eq $lastSize) { break }
+                            $lastSize = $size
+                        }
+                    }
+                    if ($ep -and -not $ep.HasExited) { try { $ep.Kill() } catch {} }
+                } catch {}
+                if ((Test-Path -LiteralPath $tmpPdf) -and (Get-Item -LiteralPath $tmpPdf).Length -gt 0) { break }
+                Write-Log "Edge $mode did not produce a PDF, trying again..." 'INFO'
+            }
+            if ((Test-Path -LiteralPath $tmpPdf) -and (Get-Item -LiteralPath $tmpPdf).Length -gt 0) {
+                Move-Item -LiteralPath $tmpPdf -Destination $pdf -Force
+                $script:ClientPdfPath = $pdf; Write-Log "Client PDF: $pdf" 'OK'
+            } else { Write-Log 'PDF could not be created - open the client HTML report and use Print > Save as PDF.' 'WARN' }
+            Start-Sleep -Milliseconds 500
+            Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $edge -and $_.StartTime -ge $script:StartTime -and ((Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine -match [regex]::Escape($work)) } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         } else { Write-Log 'Microsoft Edge not found - open the client HTML report and use Print > Save as PDF.' 'WARN' }
     } catch { Write-Log "Client report error: $($_.Exception.Message)" 'WARN' }
 

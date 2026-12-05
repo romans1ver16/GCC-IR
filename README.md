@@ -8,7 +8,7 @@ reviews logs and persistence, removes what it finds, re-checks, and writes two r
 - **Client report** (PDF + HTML): plain English, safe to hand to the client
 - **Technician report** (HTML): every finding and table
 
-**Never touched:** TeamViewer, Datto RMM, Datto AV, Datto EDR, Datto Backup.
+**Never touched:** TeamViewer, Datto RMM, Kaseya One, Datto AV, Datto EDR, Datto Backup.
 
 ## Files
 

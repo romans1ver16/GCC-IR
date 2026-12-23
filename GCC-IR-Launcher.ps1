@@ -49,7 +49,11 @@ $code = Invoke-Toolkit
 $added = @()
 if ($code -ne 0 -and $code -ne 2) {
     $ids = @(Get-ToolkitThreatIds)
-    if ($ids.Count) {
+    $sweep = ($env:SiteSweep -match '^(1|true|yes|y|on)$') -or ((@($toolArgs) -join ' ') -match '(?i)-SiteSweep')
+    if ($ids.Count -and $sweep) {
+        # Never loosen antivirus on a whole site automatically
+        Write-Host "GCC-IR-ERROR | $env:COMPUTERNAME | Microsoft Defender blocked the toolkit (detection ID: $($ids -join ', ')). This PC was NOT checked. Run it here with SiteSweep off."
+    } elseif ($ids.Count) {
         Write-Host ''
         Write-Host "[launcher] Microsoft Defender blocked the toolkit (detection ID: $($ids -join ', '))." -ForegroundColor Yellow
         $already = @()
@@ -70,7 +74,7 @@ if ($code -ne 0 -and $code -ne 2) {
             if ($newIds.Count) { Write-Host "[launcher] Blocked again under a new detection ($($newIds -join ', ')). Run the launcher once more." -ForegroundColor Yellow }
         }
     } else {
-        Write-Host '[launcher] The toolkit did not finish and no Defender detection names it. If another antivirus (e.g. Datto AV) blocked it, allow the toolkit in that policy.' -ForegroundColor Yellow
+        Write-Host "GCC-IR-ERROR | $env:COMPUTERNAME | The toolkit did not finish and no Defender detection names it. If another antivirus (e.g. Datto AV) blocked it, allow the toolkit in that policy." -ForegroundColor Yellow
     }
 }
 

@@ -65,6 +65,14 @@
 .PARAMETER DefenderScan
     None / Quick / Full. Runs in Remediate mode by default (Quick); in Audit only if set explicitly.
 
+.PARAMETER SiteSweep
+    For running across a whole client site. Defaults to Audit unless Mode is set. Removes only remote-access tools and
+    known attacker files/backdoors; heuristic hits (startup scripts, old Defender detections, exclusions) are REPORTED,
+    not deleted. No Defender scan, no client PDF, and no full log export on clean machines.
+
+.PARAMETER BlockHosts
+    Extra attacker domains/IPs to block in Remediate mode, comma separated (added to the built-in list).
+
 .PARAMETER UdfSlot
     Datto RMM UDF number (1-30) to write a one-line summary into. 0 = off.
 
@@ -79,8 +87,8 @@
 .NOTES
     Datto RMM component variables (all optional, read from environment):
       Mode (Audit|Remediate)  DaysBack  TrustedTVIds  AllowList  KeepTunnels  RemoveQuickAssist
-      DisableRDP  DefenderScan (None|Quick|Full)  UdfSlot
-    Author : GC Computers, Inc.   Version: 1.2.4
+      DisableRDP  DefenderScan (None|Quick|Full)  UdfSlot  SiteSweep  BlockHosts
+    Author : GC Computers, Inc.   Version: 1.3.0
 #>
 [CmdletBinding()]
 param(
@@ -93,6 +101,8 @@ param(
     [switch]$KeepTunnels,
     [switch]$RemoveQuickAssist,
     [switch]$DisableRDP,
+    [switch]$SiteSweep,
+    [string[]]$BlockHosts = @(),
     [ValidateSet('None','Quick','Full')]
     [string]$DefenderScan = 'Quick',
     [ValidateRange(0,30)]
@@ -134,17 +144,32 @@ $defenderScanExplicit = $PSBoundParameters.ContainsKey('DefenderScan')
 if (-not $defenderScanExplicit -and $env:DefenderScan -in @('None','Quick','Full')) { $DefenderScan = $env:DefenderScan; $defenderScanExplicit = $true }
 if (-not $PSBoundParameters.ContainsKey('UdfSlot') -and $env:UdfSlot -match '^\d+$') { $UdfSlot = [math]::Min([int]$env:UdfSlot,30) }
 
+if (-not $PSBoundParameters.ContainsKey('SiteSweep') -and $env:SiteSweep) { $SiteSweep = [switch](ConvertTo-Bool $env:SiteSweep) }
+if (-not $PSBoundParameters.ContainsKey('BlockHosts') -and $env:BlockHosts) { $BlockHosts = @($env:BlockHosts) }
+if ($SiteSweep) {
+    # Site-wide runs never change anything unless Remediate was asked for explicitly
+    if (-not $PSBoundParameters.ContainsKey('Mode') -and $env:Mode -notin @('Audit','Remediate')) { $Mode = 'Audit' }
+    if (-not $defenderScanExplicit) { $DefenderScan = 'None' }
+}
+
 # Normalise list inputs (accepts "a,b;c" in a single string)
 $TrustedTeamViewerIds = @($TrustedTeamViewerIds | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_ -replace '\s','' } | Where-Object { $_ })
 $AllowList            = @($AllowList | ForEach-Object { $_ -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
-$script:ToolVersion  = '1.2.4'
+$BlockHosts           = @($BlockHosts | ForEach-Object { $_ -split '[,;\s]+' } | ForEach-Object { ($_ -replace '\[\.\]', '.').Trim() } | Where-Object { $_ })
+
+$script:ToolVersion  = '1.3.0'
 $script:Timeline     = New-Object System.Collections.Generic.List[object]
 $script:Blocked      = New-Object System.Collections.Generic.List[object]
 $script:DefenderIOCs = New-Object System.Collections.Generic.List[object]
 $script:BlockTargets = @{}
 $script:Profiles     = @()
 $script:InVerify     = $false
+$script:Fatal        = $false
+$script:ReviewOnly   = New-Object System.Collections.Generic.List[object]
+$script:IocHits      = New-Object System.Collections.Generic.List[string]
+$script:LsaBad       = @()
+$script:MissingAgents = @()
 $script:QuickAssistPresent = $false
 $script:ClientReportPath = $null
 $script:ClientPdfPath = $null
@@ -168,6 +193,8 @@ $script:PlainByCategory = @{
     'PowerShell'     = 'PowerShell is a Windows tool for running commands. Windows itself flagged commands that look like what attackers use.'
     'Network'        = 'This is about which other computers on the internet this PC is talking to.'
     'Remediation'    = 'Some items could not be completely removed yet.'
+    'Attacker tool'  = 'A small program that attackers use to hide what they are doing on the screen was found. It has no normal business use.'
+    'Coverage'       = 'One of the security programs GC Computers uses is not installed on this computer.'
     'Containment'    = 'Steps taken to immediately cut off the intruder.'
 }
 
@@ -256,11 +283,32 @@ function Add-Timeline {
 
 #region ---------------------------------------------------------------- Catalog & matching
 # Protected products - anything whose name/path/metadata matches this is NEVER touched
-$script:ProtectedRx = '(?i)teamviewer|datto|kaseyaone|kaseya one|kaseya 365|centrastage|cagservice|aemagent|infocyte|huntagent|storagecraft|shadowsnap|shadowprotect|autotask endpoint|\\gcc\\incidentresponse|^[a-z]:\\gcc\\|[\s"''][a-z]:\\gcc\\'
+$script:ProtectedRx = '(?i)teamviewer|datto|kaseyaone|kaseya one|kaseya 365|centrastage|cagservice|aemagent|infocyte|huntagent|storagecraft|shadowsnap|shadowprotect|autotask endpoint|rocketcyber|rocketagent|rocket agent|\\gcc\\incidentresponse|^[a-z]:\\gcc\\|[\s"''][a-z]:\\gcc\\'
 foreach ($a in $AllowList) { $script:ProtectedRx += '|' + [regex]::Escape($a) }
+# ScreenConnect and attacker utilities cannot hide behind a protected name (e.g. a service displayed as "TeamViewer").
+# Only your own -AllowList and the Datto RMM / GCC working folders exempt them.
+$script:HardTools  = @('ConnectWise ScreenConnect','HideUL / HideCursor')
+$script:HardSafeRx = '(?i)\\program files( \(x86\))?\\centrastage\\|\\programdata\\centrastage\\|^[a-z]:\\gcc\\'
+foreach ($a in $AllowList) { $script:HardSafeRx += '|' + [regex]::Escape($a) }
+# Servers/clients seen in real incidents. Blocked on every PC the tool runs on in Remediate mode.
+$script:KnownBadHosts = @{
+    'gardenworldsi.live'                        = 'RocketCyber SOC alert, December 2026'
+    'relay.goldenmelon.us'                      = 'Huntress report on HideUL attacks'
+    'relay.illuminantgroup.net'                 = 'Huntress report on HideUL attacks'
+    'scx.illuminantgroup.net'                   = 'Huntress report on HideUL attacks'
+    'wir.consultingics.com'                     = 'Huntress report on HideUL attacks'
+    'adoube.vu'                                 = 'Huntress report on HideUL attacks'
+    'hosthiifran.screenconnect.com'             = 'Huntress report on HideUL attacks'
+    'instance-uxh86b-relay.screenconnect.com'   = 'Huntress report on HideUL attacks'
+    '144.172.115.59'                            = 'Huntress report on HideUL attacks'
+    '204.197.160.162'                           = 'Earlier GC Computers incident, December 2026'
+}
+foreach ($h in $BlockHosts) { $script:KnownBadHosts[$h.ToLowerInvariant()] = 'Added by technician' }
+$script:KnownBadInstances = @('af0434cd0cd55549','3eb6b27ae06ef18b','bfeb57bc3f586887','9c1aea531ba4c511','7c1d255d0efefde6','d751818fd46e5ca9','c19e38a20f1ba492')
 if ($PSCommandPath) { $script:ProtectedRx += '|' + [regex]::Escape($PSCommandPath) }
 
 $script:Catalog = @(
+    [pscustomobject]@{ Name='HideUL / HideCursor';         Category='Evasion';      Rx='\bhideul|\bhidecursor\.exe';                                  Silent=$null }
     # ---- Remote access / remote support
     [pscustomobject]@{ Name='AnyDesk';                     Category='RemoteAccess'; Rx='anydesk';                                                     Silent='--remove --silent' }
     [pscustomobject]@{ Name='ConnectWise ScreenConnect';   Category='RemoteAccess'; Rx='screenconnect|connectwise control';                            Silent=$null }
@@ -288,7 +336,7 @@ $script:Catalog = @(
     [pscustomobject]@{ Name='ISL Light / ISL Online';      Category='RemoteAccess'; Rx='isl light|isl online|islalwayson|isllight';                   Silent=$null }
     [pscustomobject]@{ Name='FixMe.it';                    Category='RemoteAccess'; Rx='fixme\.it|fixmeit';                                           Silent=$null }
     [pscustomobject]@{ Name='RemotePC';                    Category='RemoteAccess'; Rx='remotepc';                                                    Silent=$null }
-    [pscustomobject]@{ Name='Getscreen.me';                Category='RemoteAccess'; Rx='getscreen';                                                   Silent=$null }
+    [pscustomobject]@{ Name='Getscreen.me';                Category='RemoteAccess'; Rx='getscreen\.me|\bgetscreen\b';                                              Silent=$null }
     [pscustomobject]@{ Name='UltraViewer';                 Category='RemoteAccess'; Rx='ultraviewer';                                                 Silent=$null }
     [pscustomobject]@{ Name='ShowMyPC';                    Category='RemoteAccess'; Rx='showmypc';                                                    Silent=$null }
     [pscustomobject]@{ Name='Mikogo';                      Category='RemoteAccess'; Rx='mikogo';                                                      Silent=$null }
@@ -298,10 +346,10 @@ $script:Catalog = @(
     [pscustomobject]@{ Name='ConnectWise Automate';        Category='RMM';          Rx='\bltsvc|\blttray|labtech|connectwise automate';               Silent=$null }
     [pscustomobject]@{ Name='Atera';                       Category='RMM';          Rx='\batera';                                                     Silent=$null }
     [pscustomobject]@{ Name='NinjaOne';                    Category='RMM';          Rx='ninjarmm|ninjaone|\bncstreamer';                              Silent=$null }
-    [pscustomobject]@{ Name='N-able (N-central/N-sight/Take Control)'; Category='RMM'; Rx='n-able|n-central|take control agent|\bbasupsrvc|beanywhere|solarwinds msp|advanced monitoring agent'; Silent=$null }
+    [pscustomobject]@{ Name='N-able (N-central/N-sight/Take Control)'; Category='RMM'; Rx='\bn-able\b|n-central|take control agent|\bbasupsrvc|beanywhere|solarwinds msp|advanced monitoring agent'; Silent=$null }
     [pscustomobject]@{ Name='Kaseya VSA';                  Category='RMM';          Rx='kaseya agent|kaseya vsa|\bagentmon\b';              Silent=$null }
     [pscustomobject]@{ Name='ManageEngine';                Category='RMM';          Rx='manageengine|uemsagent|desktopcentral';                       Silent=$null }
-    [pscustomobject]@{ Name='Action1';                     Category='RMM';          Rx='action1';                                                     Silent=$null }
+    [pscustomobject]@{ Name='Action1';                     Category='RMM';          Rx='\baction1(?![0-9a-z])|\ba1agent';                                                     Silent=$null }
     [pscustomobject]@{ Name='MeshCentral / MeshAgent';     Category='RMM';          Rx='meshagent|meshcentral|mesh agent';                            Silent=$null }
     [pscustomobject]@{ Name='Tactical RMM';                Category='RMM';          Rx='tacticalrmm|tacticalagent|tactical rmm';                      Silent=$null }
     [pscustomobject]@{ Name='Syncro';                      Category='RMM';          Rx='\bsyncro|kabuto|repairtech';                                  Silent=$null }
@@ -309,6 +357,15 @@ $script:Catalog = @(
     [pscustomobject]@{ Name='ITarian / Comodo One';        Category='RMM';          Rx='itarian|itsmagent|itsm agent|comodo one';                     Silent=$null }
     [pscustomobject]@{ Name='Level RMM';                   Category='RMM';          Rx='level\.io|levelagent|level agent';                            Silent=$null }
     [pscustomobject]@{ Name='Fleetdeck';                   Category='RMM';          Rx='fleetdeck';                                                   Silent=$null }
+    [pscustomobject]@{ Name='PDQ Connect';                 Category='RMM';          Rx='pdq ?connect';                                                Silent=$null }
+    [pscustomobject]@{ Name='SuperOps';                    Category='RMM';          Rx='\bsuperops';                                                 Silent=$null }
+    [pscustomobject]@{ Name='Bluetrait';                   Category='RMM';          Rx='bluetrait';                                                   Silent=$null }
+    [pscustomobject]@{ Name='OptiTune';                    Category='RMM';          Rx='\boptitune';                                                 Silent=$null }
+    [pscustomobject]@{ Name='XEOX';                        Category='RMM';          Rx='\bxeox';                                                     Silent=$null }
+    [pscustomobject]@{ Name='ToDesk';                      Category='RemoteAccess'; Rx='\btodesk';                                                   Silent=$null }
+    [pscustomobject]@{ Name='Sunlogin / AweSun';           Category='RemoteAccess'; Rx='\bsunlogin|\bawesun';                                        Silent=$null }
+    [pscustomobject]@{ Name='GotoHTTP';                    Category='RemoteAccess'; Rx='\bgotohttp';                                                 Silent=$null }
+    [pscustomobject]@{ Name='HelpWire';                    Category='RemoteAccess'; Rx='\bhelpwire';                                                 Silent=$null }
     # ---- Tunnels
     [pscustomobject]@{ Name='ngrok';                       Category='Tunnel';       Rx='\bngrok';                                                     Silent=$null }
     [pscustomobject]@{ Name='Cloudflare Tunnel';           Category='Tunnel';       Rx='cloudflared';                                                 Silent=$null }
@@ -334,8 +391,12 @@ function Get-ToolMatch {
     if (-not $joined) { return $null }
     if ($joined -notmatch $script:MasterRx) { return $null }
     $ctx = ((@($Text) + @($Context)) | Where-Object { $_ }) -join ' | '
-    if (Test-Protected $ctx) { return $null }
-    foreach ($t in $script:Catalog) { if ($joined -match "(?i)$($t.Rx)") { return $t } }
+    $shielded = Test-Protected $ctx
+    foreach ($t in $script:Catalog) {
+        if ($joined -notmatch "(?i)$($t.Rx)") { continue }
+        if ($t.Name -in $script:HardTools) { if ($ctx -match $script:HardSafeRx) { continue } } elseif ($shielded) { continue }
+        return $t
+    }
     return $null
 }
 
@@ -343,6 +404,11 @@ function Register-Detection {
     param($Tool, [string]$Type, [string]$Name, [string]$Path, $Data)
     $key = ("{0}|{1}|{2}" -f $Type, $Name, $Path).ToLowerInvariant()
     if (-not $script:DetectedKeys.Add($key)) { return }
+    if ($SiteSweep -and $Tool.Name -in @($script:MalwareTool.Name, $script:ScriptTool.Name)) {
+        # Heuristic hits are never deleted across a whole site; list them for a person to look at
+        if (-not $script:InVerify) { $script:ReviewOnly.Add([pscustomobject]@{ Reason = $Tool.Name; Type = $Type; Name = $Name; Path = $Path }) }
+        return
+    }
     $script:Detected.Add([pscustomobject]@{
         Tool = $Tool.Name; Category = $Tool.Category; ToolRef = $Tool; Type = $Type; Name = $Name; Path = $Path; Data = $Data
     })
@@ -421,6 +487,10 @@ function Test-PublicIP([string]$Ip) {
 function Get-CommandRisk {
     param([string]$Command, [string]$Exe)
     $reasons = @()
+    # OneDrive's own update clean-up (RunOnce) deletes its old files through cmd.exe
+    if ($Command -match '(?i)^"?[a-z]:\\windows\\(system32|syswow64)\\cmd\.exe"? /q /c (del|rmdir /s) /q "[a-z]:\\users\\[^\\"&|]+\\appdata\\local\\microsoft\\onedrive\\[^"&|]*"$') {
+        return [pscustomobject]@{ Severity = $null; Reasons = '' }
+    }
     if ($Exe -match '(?i)\\AppData\\Local\\Microsoft\\WindowsApps\\') { $Exe = $null }   # Store app aliases (Teams etc.) - reparse points, not real binaries
     if ($Command -match '(?i)\b(powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|cmd)(\.exe)?\b' -and
         $Command -match '(?i)https?://|\s-e(nc|ncodedcommand)?\s|frombase64|downloadstring|downloadfile|\\appdata\\|\\temp\\|\\users\\public\\|\\downloads\\|\\programdata\\[^\\]+\.(ps1|vbs|js|jse|hta|bat|cmd)\b') {
@@ -664,7 +734,7 @@ function Find-PortableExecutables {
             if ($t) { Register-Detection $t 'File' $f.Name $f.FullName $f }
         }
     }
-    if ($tvFiles) {
+    if ($tvFiles -and -not $script:InVerify) {
         Add-Table 'TeamViewer executables in user folders' $tvFiles
         Add-Finding 'Low' 'TeamViewer' ("{0} TeamViewer executable(s) found in user folders" -f $tvFiles.Count) `
             'Left in place (protected). Could be your QuickSupport or one a scammer had the user download.' 'Confirm each one is your customized module.'
@@ -715,6 +785,123 @@ function Find-QuickAssist {
     }
 }
 
+function Find-AttackerFiles {
+    # HideUL / HideCursor anywhere in the usual drop locations, plus ScreenConnect's transfer folder in user profiles
+    $evasion = @($script:Catalog | Where-Object { $_.Name -eq 'HideUL / HideCursor' })[0]
+    $sc      = @($script:Catalog | Where-Object { $_.Name -eq 'ConnectWise ScreenConnect' })[0]
+    $roots = @((Join-Path $env:SystemDrive 'Users'), $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:SystemRoot 'Temp'),
+               (Join-Path $env:SystemDrive 'Temp'), (Join-Path $env:SystemDrive 'PerfLogs')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+    foreach ($r in $roots) {
+        # cmd's dir is many times faster than Get-ChildItem on big profiles
+        $hits = @(& cmd.exe /d /c "dir /s /b /a-d `"$r\hideul*`" `"$r\hidecursor*`" 2>nul")
+        foreach ($h in $hits) {
+            if ($h -notmatch '(?i)\\(hideul|hidecursor)[^\\]*\.(exe|dll|zip|7z|rar|msi)$' -or $h -match $script:HardSafeRx) { continue }
+            if ($h -match '(?i)\\All Users\\') { continue }
+            Register-Detection $evasion 'File' (Split-Path $h -Leaf) $h $null
+        }
+    }
+    $dirs = @("$env:SystemDrive\", (Join-Path $env:SystemDrive 'Temp'))
+    foreach ($p in $script:Profiles) { $dirs += @($p.Path, "$($p.Path)\Documents", "$($p.Path)\Desktop", "$($p.Path)\Downloads") }
+    foreach ($b in $dirs) {
+        foreach ($d in (Get-ChildItem -LiteralPath $b -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($d.FullName -match $script:HardSafeRx) { continue }
+            if ($d.Name -match '(?i)^(hideul|hidecursor)$') { Register-Detection $evasion 'Folder' $d.Name $d.FullName $null }
+            elseif ($d.Name -match '(?i)^(screenconnect( client \([0-9a-f]+\))?|connectwise ?control)$') { Register-Detection $sc 'Folder' $d.Name $d.FullName $null }
+        }
+    }
+}
+
+function Find-ScreenConnectRegistry {
+    # Pieces the ScreenConnect uninstaller can leave behind: Safe Mode entry, sc- link handler, event source, sign-in hooks
+    $sc = @($script:Catalog | Where-Object { $_.Name -eq 'ConnectWise ScreenConnect' })[0]
+    $rx = '(?i)screenconnect'
+    if ($rx -and ('ScreenConnect' -match $script:HardSafeRx)) { return }   # allow-listed
+    $cc = 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet'
+    foreach ($r in "$cc\Control\SafeBoot\Network", "$cc\Control\SafeBoot\Minimal", "$cc\Services\EventLog\Application") {
+        foreach ($k in (Get-ChildItem -LiteralPath $r -ErrorAction SilentlyContinue)) {
+            if ($k.PSChildName -match '(?i)^screenconnect') { Register-Detection $sc 'RegistryKey' $k.PSChildName $k.PSPath $null }
+        }
+    }
+    $cls = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes'
+    foreach ($k in (Get-Item -Path "$cls\sc-*" -ErrorAction SilentlyContinue)) {
+        $cmd = (Get-ItemProperty -LiteralPath "$($k.PSPath)\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+        if ($cmd -match $rx) { Register-Detection $sc 'RegistryKey' $k.PSChildName $k.PSPath $null }
+    }
+    foreach ($k in (Get-ChildItem -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers' -ErrorAction SilentlyContinue)) {
+        $clsid = "$cls\CLSID\$($k.PSChildName)"
+        $dll = (Get-ItemProperty -LiteralPath "$clsid\InprocServer32" -ErrorAction SilentlyContinue).'(default)'
+        if ("$dll" -match $rx) {
+            Register-Detection $sc 'RegistryKey' "Sign-in screen hook $($k.PSChildName)" $k.PSPath $null
+            Register-Detection $sc 'RegistryKey' "Sign-in screen hook class $($k.PSChildName)" $clsid $null
+        }
+    }
+    $pk = @((Get-ItemProperty -LiteralPath "$cc\Control\Lsa" -ErrorAction SilentlyContinue).'Authentication Packages')
+    $script:LsaBad = @($pk | Where-Object { $_ -match $rx })
+    if ($script:LsaBad.Count -and -not $script:InVerify) {
+        Add-Finding 'High' 'Persistence' 'ScreenConnect is hooked into the Windows sign-in process (LSA)' ($script:LsaBad -join ', ') $(if ($script:IsRemediate) { 'The entry is removed. Restart to unload it.' } else { 'Run in Remediate mode to remove.' })
+    }
+}
+
+function Test-KnownAttacker {
+    # Traces that this PC met the known attacker, even if the files are already gone. Runs BEFORE any blocking.
+    $ids = @()
+    foreach ($d in ($script:Detected | Where-Object { $_.Tool -eq 'ConnectWise ScreenConnect' })) {
+        foreach ($m in [regex]::Matches("$($d.Name) $($d.Path)", '\(([0-9a-fA-F]{16})\)')) { $ids += $m.Groups[1].Value.ToLowerInvariant() }
+    }
+    foreach ($e in (Get-EventsX -LogName 'System' -Filter '(EventID=7045)' -Max 500)) {
+        foreach ($m in [regex]::Matches([string](Get-EventData $e).ServiceName, '(?i)ScreenConnect Client \(([0-9a-f]{16})\)')) { $ids += $m.Groups[1].Value.ToLowerInvariant() }
+    }
+    $script:ScIds = @($ids | Select-Object -Unique)
+    foreach ($i in $script:ScIds) {
+        if ($i -in $script:KnownBadInstances) {
+            $script:IocHits.Add("ScreenConnect ID $i")
+            Add-Finding 'Critical' 'Remote Access' "ScreenConnect ID $i belongs to a known attacker" 'Matches an earlier incident or SOC alert.' 'Treat this PC as compromised: change passwords and consider reimaging.'
+        }
+    }
+    foreach ($c in (Get-DnsClientCache -ErrorAction SilentlyContinue)) {
+        $n = ([string]$c.Entry).TrimEnd('.').ToLowerInvariant()
+        if ([string]$c.Data -in @('0.0.0.0', '127.0.0.1')) { continue }     # our own hosts-file block
+        foreach ($k in $script:KnownBadHosts.Keys) {
+            if ($n -eq $k -or $n.EndsWith(".$k")) {
+                if ("DNS $n" -in $script:IocHits) { continue }
+                $script:IocHits.Add("DNS $n")
+                Add-Finding 'Critical' 'Network' "This PC recently looked up a known attacker server: $n" $script:KnownBadHosts[$k] 'Find out which program contacted it.'
+            }
+        }
+    }
+    foreach ($f in (Get-ChildItem -Path (Join-Path $env:SystemRoot 'Prefetch\*') -Include 'HIDEUL*.pf','HIDECURSOR.EXE*.pf' -Force -ErrorAction SilentlyContinue)) {
+        $script:IocHits.Add("Ran: $($f.Name)")
+        Add-Timeline $f.LastWriteTime "$(($f.Name -split '-')[0]) was run on this computer" 'Critical' 'Windows Prefetch' -AnyDate
+        Add-Finding 'Critical' 'Attacker tool' "$(($f.Name -split '-')[0]) has been RUN on this PC (last about $($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))" $f.FullName 'An attacker had hands-on access around this time.'
+    }
+    # Whose profile were the attacker's files in?
+    $who = @($script:Detected | Where-Object { $_.Tool -in $script:HardTools -and $_.Path -match '(?i)^[a-z]:\\users\\([^\\]+)\\' } | ForEach-Object { [regex]::Match($_.Path, '(?i)^[a-z]:\\users\\([^\\]+)\\').Groups[1].Value } | Select-Object -Unique)
+    foreach ($w in $who) {
+        if ($w -in @('Public','Default')) { continue }
+        $det = 'Not a local account (domain or Microsoft 365 user, or a deleted account).'
+        $u = Get-LocalUser -Name $w -ErrorAction SilentlyContinue
+        if ($u) {
+            $adm = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -eq $u.SID.Value }).Count -gt 0
+            $det = "Local account | Enabled: $($u.Enabled) | Administrator: $adm | Password set: $($u.PasswordLastSet) | Last logon: $($u.LastLogon)"
+        }
+        $pf = Get-Item -LiteralPath (Join-Path $env:SystemDrive "Users\$w") -Force -ErrorAction SilentlyContinue
+        if ($pf) { $det += " | Profile created: $($pf.CreationTime)" }
+        Add-Finding 'High' 'Accounts' "Attacker files were in the profile of '$w'" $det "If you did not create '$w', disable it. If it is real, reset its password everywhere it is used." `
+            -Plain "The intruder's files were stored under the login '$w', so that login was probably being used by them."
+    }
+}
+
+function Test-AgentCoverage {
+    $want = [ordered]@{ 'Datto RMM' = 'cagservice|centrastage'; 'Datto EDR' = 'huntagent|infocyte|datto edr'; 'RocketCyber' = 'rocketagent|rocketcyber|rocket agent'; 'TeamViewer' = 'teamviewer' }
+    $have = @(); $miss = @()
+    foreach ($k in $want.Keys) {
+        if (@($script:Inv.Services | Where-Object { "$($_.Name) $($_.DisplayName) $($_.PathName)" -match "(?i)$($want[$k])" }).Count) { $have += $k } else { $miss += $k }
+    }
+    $script:MissingAgents = $miss
+    $script:SysInfo['GC Computers agents'] = "Installed: $($have -join ', ')$(if ($miss) { " | MISSING: $($miss -join ', ')" })"
+    if ($miss) { Add-Finding 'Low' 'Coverage' "Not installed: $($miss -join ', ')" 'Matched by Windows service name.' 'Install the missing agent(s).' }
+}
+
 function Invoke-Discovery {
     param([switch]$Quiet)
     $steps = @(
@@ -729,6 +916,8 @@ function Invoke-Discovery {
         @{ N = 'Printers';             S = { Find-RemotePrinters } }
         @{ N = 'Registry keys';        S = { Find-RemoteRegistryKeys } }
         @{ N = 'Defender leftovers';   S = { Find-DefenderMalware; Find-MalwareReferences } }
+        @{ N = 'Attacker files';       S = { Find-AttackerFiles } }
+        @{ N = 'ScreenConnect hooks';  S = { Find-ScreenConnectRegistry } }
         @{ N = 'Disguised services';   S = { Find-DisguisedServices } }
     )
     foreach ($st in $steps) {
@@ -862,6 +1051,11 @@ function Get-BlockTargets {
         foreach ($m in [regex]::Matches($cmd, '(?i)[?&]h=([^&\s"'']+)')) { & $add $m.Groups[1].Value "Relay server that $($d.Tool) connects to" }
         foreach ($m in [regex]::Matches($cmd, '(?i)https?://([^/:\s?"''<>]+)')) { & $add $m.Groups[1].Value "Server address configured in $($d.Tool)" }
     }
+    foreach ($d in ($script:Detected | Where-Object { $_.Type -eq 'Folder' -and $_.Tool -eq 'ConnectWise ScreenConnect' })) {
+        foreach ($f in (Get-ChildItem -LiteralPath $d.Path -Filter '*.config' -File -Recurse -Depth 1 -Force -ErrorAction SilentlyContinue | Where-Object { $_.Length -lt 1MB })) {
+            foreach ($m in [regex]::Matches([string](Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue), '(?i)(?:[?&]|&amp;)h=([^&\s"''<>]+)')) { & $add $m.Groups[1].Value "Relay server in $($d.Tool) settings" }
+        }
+    }
     foreach ($e in (Get-EventsX -LogName 'System' -Filter '(EventID=7045)' -Max 300)) {
         $ed = Get-EventData $e
         if (-not (Get-ToolMatch -Text @($ed.ServiceName, $ed.ImagePath))) { continue }
@@ -875,7 +1069,9 @@ function Get-BlockTargets {
         }
     }
     $script:BlockTargets = $targets
+    $script:Relays = @($targets.Keys)
     if ($targets.Count) { Write-Log ("Intruder servers identified: {0}" -f ($targets.Keys -join ', ')) 'FIND' }
+    foreach ($k in $script:KnownBadHosts.Keys) { & $add $k "Known attacker server ($($script:KnownBadHosts[$k]))" }
 }
 
 function Invoke-Containment {
@@ -894,7 +1090,8 @@ function Invoke-Containment {
         } else {
             $hostNames += $k
             $res = @()
-            try { $res = @(Resolve-DnsName -Name $k -DnsOnly -ErrorAction Stop | Where-Object { $_.IPAddress } | ForEach-Object { $_.IPAddress }) } catch {}
+            # Known-bad names nobody here contacted: block by name only. Their current IP may be shared hosting used by real sites.
+            if ($why -notmatch '^Known attacker server') { try { $res = @(Resolve-DnsName -Name $k -DnsOnly -ErrorAction Stop | Where-Object { $_.IPAddress } | ForEach-Object { $_.IPAddress }) } catch {} }
             foreach ($r in $res) { if (Test-PublicIP $r) { $ips.Add($r) } }
             $script:Blocked.Add([pscustomobject]@{ Address = $k; Type = 'Web address (domain)'; Why = ($why + $(if ($res) { " | currently resolves to $($res -join ', ')" } else { '' })); Status = '' })
         }
@@ -940,9 +1137,9 @@ function Invoke-Containment {
         $b.Status = if ($b.Type -like 'Web*') { if ($hostsOk -or $fwOk) { 'Blocked' } else { 'Block failed' } } else { if ($fwOk) { 'Blocked' } else { 'Block failed' } }
     }
     if ($script:Blocked.Count) {
-        Add-Finding 'Info' 'Containment' "Blocked $($script:Blocked.Count) intruder server address(es)" (($script:Blocked | ForEach-Object { $_.Address }) -join ', ') `
+        Add-Finding 'Info' 'Containment' "Blocked $($script:Blocked.Count) attacker server address(es)" (($script:Blocked | ForEach-Object { "$($_.Address)" }) -join ', ') `
             'Add the same addresses to the client''s UniFi firewall so other computers are protected too.' `
-            -Plain 'This computer can no longer talk to the servers the intruder''s software was using. The rules are in Windows Firewall under the group "GCC-IR Blocks".'
+            -Plain 'This computer can no longer talk to servers that attackers are known to use. The rules are in Windows Firewall under the group "GCC-IR Blocks".'
     }
 }
 
@@ -966,6 +1163,11 @@ function Add-ToolFindings {
                 $threat = ($g.Group | Where-Object { $_.Type -in @('Folder','File') } | ForEach-Object { [string]$_.Data } | Select-Object -Unique) -join ', '
                 Add-Finding 'Critical' 'Malware' "Malicious files still on the computer: $where" "$threat | $types" $rec `
                     -Plain "Microsoft Defender identified these files as malicious ($threat) and stopped them from running at the time, but the files were still on the computer, along with whatever was set up to start them again. Malware like this can steal passwords, install other programs, or open the door for an outsider."
+            }
+            'Evasion' {
+                $where = ($g.Group | Where-Object { $_.Type -in @('Folder','File','Process') } | ForEach-Object { $_.Path } | Select-Object -Unique) -join ', '
+                Add-Finding 'Critical' 'Attacker tool' "HideUL / HideCursor found: $where" $types $rec `
+                    -Plain "A small program attackers use to hide what they are doing on the screen was found$(if ($running) { ' and was running' }). It has no normal business use and means someone was controlling this computer."
             }
             'RMM' {
                 Add-Finding 'High' 'Remote Access' "$name is installed (remote management software)" $types $rec `
@@ -1006,6 +1208,10 @@ function Save-Evidence {
               'Microsoft-Windows-TaskScheduler/Operational','Microsoft-Windows-Sysmon/Operational',
               'Microsoft-Windows-Bits-Client/Operational')
     $ok = 0
+    $free = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'" -ErrorAction SilentlyContinue).FreeSpace
+    $script:LowDisk = ($null -ne $free -and $free -lt 3GB)
+    if ($script:LowDisk) { Write-Log ("Only {0:N1} GB free: event log copies and ZIP skipped so the drive does not fill up" -f ($free / 1GB)) 'WARN'; $logs = @() }
+    elseif ($SiteSweep -and -not (Get-PrimaryTools).Count -and -not $script:IocHits.Count) { $logs = @() }
     foreach ($l in $logs) {
         $f = Join-Path $evtDir (($l -replace '[\\/ ]', '_') + '.evtx')
         $null = & wevtutil.exe epl "$l" "$f" 2>&1
@@ -1034,7 +1240,7 @@ function Save-Evidence {
         $h = $null; try { $h = (Get-FileHash -LiteralPath $d.Path -Algorithm SHA256 -ErrorAction Stop).Hash } catch {}
         [pscustomobject]@{ Tool = $d.Tool; File = $d.Path; SHA256 = $h }
     })
-    foreach ($d in ($script:Detected | Where-Object { $_.Type -eq 'Folder' -and $_.Category -eq 'Malware' })) {
+    foreach ($d in ($script:Detected | Where-Object { $_.Type -eq 'Folder' -and ($_.Category -eq 'Malware' -or $_.Tool -in $script:HardTools) })) {
         foreach ($f in (Get-ChildItem -LiteralPath $d.Path -Recurse -File -Force -ErrorAction SilentlyContinue | Select-Object -First 200)) {
             $h = $null; try { $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256 -ErrorAction Stop).Hash } catch {}
             $hashRows += [pscustomobject]@{ Tool = $d.Tool; File = $f.FullName; SHA256 = $h }
@@ -1375,13 +1581,13 @@ function Test-Defender {
                     ($e.Type -eq 'Extension' -and $e.Value -match '(?i)^\.?(exe|dll|ps1|bat|vbs|js|scr|msi)$') -or
                     ($e.Type -eq 'Process' -and (Test-UserWritablePath $e.Value))) {
                 $risk = 'Suspicious'
-                $script:ExclToRemove.Add($e)
+                if (-not $SiteSweep) { $script:ExclToRemove.Add($e) }
             }
             [pscustomobject]@{ Type = $e.Type; Value = $e.Value; Risk = $risk }
         }
         Add-Table 'Defender exclusions' $exRows
         foreach ($r in ($exRows | Where-Object { $_.Risk -eq 'Suspicious' })) {
-            Add-Finding 'High' 'Antivirus' "Suspicious Defender exclusion ($($r.Type)): $($r.Value)" 'Attackers add exclusions to hide tools.' $(if ($script:IsRemediate) { 'Will be removed.' } else { 'Remove it.' })
+            Add-Finding 'High' 'Antivirus' "Suspicious Defender exclusion ($($r.Type)): $($r.Value)" 'Attackers add exclusions to hide tools.' $(if ($script:IsRemediate -and -not $SiteSweep) { 'Will be removed.' } else { 'Remove it if it is not yours.' })
         }
     } catch {}
 
@@ -1394,7 +1600,7 @@ function Test-Defender {
 
 function Register-StartupScript {
     param([string]$Type, [string]$Name, [string]$Command, $Data, [string]$ItemPath = '')
-    $isRemoval = $script:IsRemediate
+    $isRemoval = ($script:IsRemediate -and -not $SiteSweep)
     Register-Detection $script:ScriptTool $Type $Name $(if ($ItemPath) { $ItemPath } else { $Command }) $Data
     $files = @([regex]::Matches([string]$Command, '(?i)[A-Za-z]:\\[^"<>|*?]+?\.(js|jse|vbs|vbe|ps1|bat|cmd|hta|wsf|exe|dll)\b') | ForEach-Object { $_.Value } |
                Where-Object { $_ -notmatch '(?i)^[a-z]:\\windows\\' } | Select-Object -Unique)
@@ -1414,7 +1620,7 @@ function Register-StartupScript {
         elseif (Test-Path -LiteralPath $f -PathType Leaf) { Register-Detection $script:ScriptTool 'File' (Split-Path $f -Leaf) $f 'Hidden startup script'; $where += $f }
     }
     Add-Finding 'Critical' 'Persistence' "Hidden startup script: $Name" $Command `
-        $(if ($isRemoval) { "Removed automatically$(if ($where) { ' along with ' + ($where -join ', ') })." } else { 'Run in Remediate mode to remove.' }) `
+        $(if ($isRemoval) { "Removed automatically$(if ($where) { ' along with ' + ($where -join ', ') })." } elseif ($SiteSweep) { 'Report only. If it is not yours, run the tool on this PC with SiteSweep off to remove it.' } else { 'Run in Remediate mode to remove.' }) `
         -Plain 'Something was set up to secretly run a script every time this user logs in, using a Windows scripting tool with no window, from a hidden folder in the user''s profile. Legitimate software almost never does this; it is a common way for malware to keep itself running and reinstall the intruder''s tools.'
 }
 
@@ -1430,7 +1636,7 @@ function Test-Persistence {
             $script:IfeoToFix.Add($k.PSPath)
         } elseif ($dbg -notmatch '(?i)vsjitdebugger|windbg|procexp') {
             Add-Finding 'High' 'Persistence' "IFEO Debugger hijack on $($k.PSChildName)" $dbg
-            $script:IfeoToFix.Add($k.PSPath)
+            if (-not $SiteSweep) { $script:IfeoToFix.Add($k.PSPath) }
         }
     }
 
@@ -1467,7 +1673,7 @@ function Test-Persistence {
         if ($c.Name -eq 'SCM Event Log Consumer') { continue }
         $cmd = ("{0} {1} {2}" -f $c.CommandLineTemplate, $c.ExecutablePath, $c.ScriptText).Trim()
         $sus = ((Get-ToolMatch -Text @($cmd)) -or $cmd -match '(?i)powershell|cmd\.exe|mshta|wscript|cscript|http|\\temp\\|\\appdata\\|frombase64|-enc')
-        if ($sus) { $script:WmiToRemove.Add($c) }
+        if ($sus -and (-not $SiteSweep -or (Get-ToolMatch -Text @($cmd)))) { $script:WmiToRemove.Add($c) }
         [pscustomobject]@{ Consumer = $c.Name; Class = $c.CimClass.CimClassName; Command = ($cmd -replace '\s+', ' '); Suspicious = $sus }
     }
     $wRows = @($wRows)
@@ -1616,7 +1822,8 @@ function Stop-ToolProcesses([string]$Pass) {
         if (-not $hit -and $p.CommandLine) {
             foreach ($m in $malPaths) { if ($p.CommandLine.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hit = $true; break } }
         }
-        if (-not $hit -or (Test-Protected "$($p.Name) $($p.ExecutablePath)")) { continue }
+        if (-not $hit) { continue }
+        if (-not $t -and (Test-Protected "$($p.Name) $($p.ExecutablePath)")) { continue }   # $t is already checked against the protected list
         try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; Add-Action "$($p.Name) (PID $($p.ProcessId))" "Kill process [$Pass]" 'Success' $p.ExecutablePath }
         catch { if (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue) { Add-Action "$($p.Name) (PID $($p.ProcessId))" "Kill process [$Pass]" 'Failed' $_.Exception.Message } }
     }
@@ -1668,9 +1875,10 @@ function Remove-PathForce([string]$Path) {
 function Invoke-Remediation {
     Write-Section 'Remediation'
     $primary = Get-PrimaryTools
-    if (-not $primary.Count) { Write-Log 'No remote-access tools to remove.' 'OK' }
+    $leftKeys = @($script:Detected | Where-Object { $_.Type -eq 'RegistryKey' -and $_.Tool -in $script:HardTools })
+    if (-not $primary.Count -and -not $leftKeys.Count) { Write-Log 'No remote-access tools to remove.' 'OK' }
     else {
-        Write-Log ("Removing: {0}" -f ($primary -join ', ')) 'STEP'
+        Write-Log ("Removing: {0}" -f $(if ($primary.Count) { $primary -join ', ' } else { 'ScreenConnect leftover settings' })) 'STEP'
 
         # 1. Disable + stop services (disabled first so recovery actions cannot restart them)
         foreach ($d in ($script:Detected | Where-Object { $_.Type -eq 'Service' })) {
@@ -1726,10 +1934,23 @@ function Invoke-Remediation {
                 try { Remove-Item -LiteralPath $d.Path -Recurse -Force -ErrorAction Stop; Add-Action $d.Name 'Delete leftover uninstall entry' 'Success' } catch { Add-Action $d.Name 'Delete leftover uninstall entry' 'Failed' $_.Exception.Message }
             }
         }
-        foreach ($d in ($script:Detected | Where-Object { $_.Type -eq 'RegistryKey' -and $_.Tool -in $primary })) {
+        foreach ($d in ($script:Detected | Where-Object { $_.Type -eq 'RegistryKey' -and ($_.Tool -in $primary -or $_.Tool -in $script:HardTools) })) {
             if (-not (Test-Path -LiteralPath $d.Path)) { continue }
             try { Remove-Item -LiteralPath $d.Path -Recurse -Force -ErrorAction Stop; Add-Action $d.Path 'Delete registry key' 'Success' } catch { Add-Action $d.Path 'Delete registry key' 'Failed' $_.Exception.Message }
         }
+    }
+
+    # ScreenConnect sign-in hook: take out only its own entry and never leave the Windows default (msv1_0) missing
+    if ($script:LsaBad.Count) {
+        $lsa = 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Lsa'
+        try {
+            $keep = [string[]]@((Get-ItemProperty -LiteralPath $lsa -ErrorAction Stop).'Authentication Packages' | Where-Object { $_ -and $_ -notin $script:LsaBad })
+            if ($keep -contains 'msv1_0') {
+                Set-ItemProperty -LiteralPath $lsa -Name 'Authentication Packages' -Value $keep -Type MultiString -ErrorAction Stop
+                Add-Action ($script:LsaBad -join ', ') 'Remove sign-in hook' 'Success' "Kept: $($keep -join ', ')"
+                $script:RebootNeeded = $true
+            } else { Add-Action ($script:LsaBad -join ', ') 'Remove sign-in hook' 'Failed' 'Windows default msv1_0 not found in the list; left alone for a manual check' }
+        } catch { Add-Action ($script:LsaBad -join ', ') 'Remove sign-in hook' 'Failed' $_.Exception.Message }
     }
 
     # Backdoors / persistence
@@ -1787,7 +2008,7 @@ function Invoke-Verification {
     $savedIocs = $script:DefenderIOCs.ToArray()
     $script:Detected.Clear(); $script:DetectedKeys.Clear()
     $script:InVerify = $true
-    try { Find-RemoteServices; Find-RemoteProcesses; Find-RemotePrograms; Find-RemoteTasks; Find-RemoteAutoruns; Find-RemoteFolders; Find-DefenderMalware }
+    try { Find-RemoteServices; Find-RemoteProcesses; Find-RemotePrograms; Find-RemoteTasks; Find-RemoteAutoruns; Find-RemoteFolders; Find-PortableExecutables; Find-AttackerFiles; Find-ScreenConnectRegistry; Find-DefenderMalware }
     catch { Write-Log "Verification scan error: $($_.Exception.Message)" 'WARN' }
     $script:InVerify = $false
     $script:DefenderIOCs.Clear(); foreach ($i in $savedIocs) { $script:DefenderIOCs.Add($i) }
@@ -1867,6 +2088,7 @@ function Get-PlainAction($a) {
         '^Delete printer'             { return "Removed a virtual printer or driver ($t) the program had added." }
         '^Delete leftover uninstall'  { return "Removed '$t' from the list of installed programs." }
         '^Delete registry key'        { return "Removed leftover settings ($t)." }
+        '^Remove sign-in hook'        { return "Removed the remote-control program's hook into the Windows sign-in process ($t)." }
         '^Remove IFEO'                { return 'Removed a hidden backdoor that could open an administrator window at the Windows login screen.' }
         '^SFC repair'                 { return "Repaired a Windows system file that had been swapped out ($t)." }
         '^Remove WMI'                 { return "Removed a hidden automatic trigger ($t) that could run commands without anyone noticing." }
@@ -1911,7 +2133,8 @@ function New-Report {
     if ($firstBad) {
         $sum.Add("The earliest sign of trouble we found was on <b>$($firstBad.Time.ToString('dddd, MMMM d, yyyy \a\t h:mm tt'))</b>: $(Enc $firstBad.Event).")
     }
-    if ($script:IsRemediate -and ($tools.Count -or $script:Blocked.Count)) {
+    $blockedOk = @($blockedOk | Where-Object { $tools.Count -or $script:Relays.Count -or $_.Why -notmatch '^Known attacker server' })
+    if ($script:IsRemediate -and ($tools.Count -or $script:Relays.Count)) {
         $c = "Before doing anything else, the tool <b>cut the intruder off</b>: it stopped their programs"
         if ($blockedOk.Count) { $c += " and blocked this computer from talking to <b>$($blockedOk.Count) server address$(if ($blockedOk.Count -gt 1) {'es'}) the intruder used</b>" }
         $sum.Add("$c. It then saved a copy of the evidence and removed everything it found ($okCount step$(if ($okCount -ne 1) {'s'}) completed$(if ($failCount) { ", <b>$failCount could not be completed</b>" }))." )
@@ -2160,7 +2383,8 @@ td.when{white-space:nowrap;color:#475569;width:170px}
         # PDF via Microsoft Edge (built into Windows 10/11). Rendered in a temp folder Edge can always read/write,
         # then moved into the (locked-down) results folder. Edge can hand off and exit early, so wait for the file.
         $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-        if ($edge) {
+        if ($SiteSweep) { Write-Log 'Site sweep: client PDF skipped' }
+        elseif ($edge) {
             $pdf  = [IO.Path]::ChangeExtension($script:ClientReportPath, '.pdf')
             $work = Join-Path $env:SystemRoot ("Temp\gccir-pdf-" + [guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -2196,14 +2420,14 @@ td.when{white-space:nowrap;color:#475569;width:170px}
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         } else { Write-Log 'Microsoft Edge not found - open the client HTML report and use Print > Save as PDF.' 'WARN' }
         # Readable handout copy (the results folder itself is locked to SYSTEM/Administrators)
-        try {
+        if (-not $SiteSweep) { try {
             $handout = 'C:\GCC\Reports'
             New-Item -ItemType Directory -Path $handout -Force | Out-Null
             Copy-Item -LiteralPath $script:ClientReportPath -Destination $handout -Force
             if ($script:ClientPdfPath) { Copy-Item -LiteralPath $script:ClientPdfPath -Destination $handout -Force }
             $script:HandoutDir = $handout
             Write-Log "Client report copy for handing over: $handout" 'OK'
-        } catch { Write-Log "Could not copy the client report to C:\GCC\Reports: $($_.Exception.Message)" 'WARN' }
+        } catch { Write-Log "Could not copy the client report to C:\GCC\Reports: $($_.Exception.Message)" 'WARN' } }
     } catch { Write-Log "Client report error: $($_.Exception.Message)" 'WARN' }
 
     $script:ReportPath = Join-Path $script:OutDir ("TechnicianReport_{0}_{1}.html" -f $env:COMPUTERNAME, $stamp)
@@ -2261,6 +2485,13 @@ try {
     $tl = Get-PrimaryTools
     if ($tl.Count) { Write-Log ("Found: {0}" -f ($tl -join ', ')) 'FIND' } else { Write-Log 'No unauthorized remote-access software or malware leftovers found.' 'OK' }
 
+    if ($script:ReviewOnly.Count) {
+        Add-Table 'Needs a look (site sweep does not delete these)' $script:ReviewOnly
+        Add-Finding 'High' 'Malware' "$($script:ReviewOnly.Count) leftover item(s) from old Defender detections still on disk" (($script:ReviewOnly | ForEach-Object { $_.Path }) -join ' ; ') 'Report only. Run the tool on this PC with SiteSweep off to remove them.'
+    }
+    try { Test-KnownAttacker } catch { Write-Log "Known-attacker check error: $($_.Exception.Message)" 'WARN' }
+    try { Test-AgentCoverage } catch { Write-Log "Agent check error: $($_.Exception.Message)" 'WARN' }
+
     # Contain first: stop the intruder's programs and block their servers before anything else
     Get-BlockTargets
     Invoke-Containment
@@ -2285,6 +2516,7 @@ try {
     $script:SysInfo['Duration'] = ("{0:N1} minutes" -f ((Get-Date) - $script:StartTime).TotalMinutes)
     New-Report
 } catch {
+    $script:Fatal = $true
     Write-Log "FATAL: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)" 'ERROR'
     try { New-Report } catch {}
 } finally {
@@ -2292,11 +2524,11 @@ try {
 }
 
 # ZIP for easy pickup
-try {
+if (-not $script:LowDisk -and -not ($SiteSweep -and -not (Get-PrimaryTools).Count -and -not $script:IocHits.Count)) { try {
     $zip = "$script:OutDir.zip"
     Compress-Archive -Path (Join-Path $script:OutDir '*') -DestinationPath $zip -Force -ErrorAction Stop
     Write-Log "Archive: $zip" 'OK'
-} catch { Write-Log "ZIP failed: $($_.Exception.Message)" 'WARN' }
+} catch { Write-Log "ZIP failed: $($_.Exception.Message)" 'WARN' } }
 
 # Datto RMM UDF summary
 $c = $script:Counts
@@ -2322,5 +2554,19 @@ Write-Host "   Tech    : $script:ReportPath"
 if ($script:HandoutDir) { Write-Host "   Handout : $script:HandoutDir (client report, readable without admin)" -ForegroundColor Green }
 Write-Host "   Evidence: $script:EvidenceDir"
 Write-Host ' ==========================================================================' -ForegroundColor DarkCyan
+
+# One line per PC for Datto: alert on "GCC-IR-ALERT" in the component's StdOut post-condition
+$found = @(Get-PrimaryTools)
+$left  = @($script:Remaining).Count + @($script:Actions | Where-Object { $_.Result -eq 'Failed' -and $_.Action -match '^(Delete|Contain|Remove sign-in|Kill)' }).Count
+$state = if ($script:Fatal -or -not $c) { 'GCC-IR-ERROR' }
+         elseif ($found.Count -and $script:IsRemediate -and -not $left -and -not $script:RebootNeeded) { 'GCC-IR-REMOVED' }
+         elseif ($found.Count) { 'GCC-IR-ALERT' }
+         elseif ($script:IocHits.Count) { 'GCC-IR-ALERT-TRACES' }   # nothing installed now, but logs show the attacker was here
+         elseif ($script:ReviewOnly.Count) { 'GCC-IR-REVIEW' }
+         else { 'GCC-IR-CLEAN' }
+Write-Host ("{0} | {1} | {2} | Tools: {3} | Attacker traces: {4} | Servers: {5} | ScreenConnect IDs: {6} | Missing agents: {7} | Reboot: {8}" -f $state, $env:COMPUTERNAME, $Mode,
+    $(if ($found) { $found -join ', ' } else { 'none' }), $(if ($script:IocHits.Count) { $script:IocHits -join ', ' } else { 'none' }), $(if ($script:Relays) { $script:Relays -join ', ' } else { 'none' }),
+    $(if ($script:ScIds) { $script:ScIds -join ', ' } else { 'none' }), $(if ($script:MissingAgents) { $script:MissingAgents -join ', ' } else { 'none' }), $(if ($script:RebootNeeded) { 'YES' } else { 'no' }))
+if ($script:Fatal) { exit 1 }
 exit 0
 #endregion
